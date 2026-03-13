@@ -158,22 +158,84 @@ defmodule NPM do
   defp full_install(deps) do
     {resolve_us, result} =
       :timer.tc(fn ->
-        NPM.Resolver.clear_cache()
-        NPM.Resolver.resolve(deps)
+        NPM.TreeResolver.resolve(deps)
       end)
 
     case result do
       {:ok, resolved} ->
-        Mix.shell().info("Resolved #{map_size(resolved)} packages in #{format_ms(resolve_us)}")
+        total = map_size(resolved.hoisted) + map_size(resolved.nested)
+        nested_count = map_size(resolved.nested)
 
-        lockfile = build_lockfile(resolved)
+        msg = "Resolved #{total} packages in #{format_ms(resolve_us)}"
+        msg = if nested_count > 0, do: msg <> " (#{nested_count} nested)", else: msg
+        Mix.shell().info(msg)
+
+        lockfile = build_tree_lockfile(resolved)
         NPM.Lockfile.write(lockfile)
-        link_from_lockfile(lockfile)
+        link_from_tree(resolved)
 
-      {:error, message} ->
-        Mix.shell().error("Resolution failed:\n#{message}")
+      {:error, reason} ->
+        Mix.shell().error("Resolution failed: #{inspect(reason)}")
         {:error, :resolution_failed}
     end
+  end
+
+  defp link_from_tree(resolved) do
+    all_packages = Map.merge(resolved.hoisted, resolved.nested)
+    cached = Enum.count(all_packages, fn {_key, info} ->
+      name = extract_name_from_tarball(info.tarball)
+      NPM.Cache.cached?(name, info.version)
+    end)
+    to_fetch = map_size(all_packages) - cached
+
+    if to_fetch > 0 do
+      Mix.shell().info("Fetching #{to_fetch} package#{if to_fetch != 1, do: "s", else: ""}...")
+    end
+
+    {link_us, result} = :timer.tc(fn -> NPM.TreeLinker.link(resolved, @node_modules) end)
+
+    case result do
+      :ok ->
+        count = map_size(all_packages)
+        Mix.shell().info(
+          "Installed #{count} package#{if count != 1, do: "s", else: ""} in #{format_ms(link_us)}"
+        )
+        :ok
+
+      error ->
+        error
+    end
+  end
+
+  defp build_tree_lockfile(resolved) do
+    # Merge hoisted and nested into a flat lockfile for compatibility
+    hoisted = for {name, info} <- resolved.hoisted, into: %{} do
+      {name, %{
+        version: info.version,
+        integrity: info.integrity,
+        tarball: info.tarball,
+        dependencies: info.dependencies
+      }}
+    end
+
+    nested = for {path, info} <- resolved.nested, into: %{} do
+      {"nested:" <> path, %{
+        version: info.version,
+        integrity: info.integrity,
+        tarball: info.tarball,
+        dependencies: info.dependencies
+      }}
+    end
+
+    Map.merge(hoisted, nested)
+  end
+
+  defp extract_name_from_tarball(tarball) do
+    tarball
+    |> String.split("/")
+    |> Enum.take_while(&(&1 != "-"))
+    |> Enum.drop(3)
+    |> Enum.join("/")
   end
 
   defp link_from_lockfile(lockfile) do
